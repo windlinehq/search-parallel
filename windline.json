@@ -10,6 +10,9 @@
     "secret@1"
   ],
   "permissions": [
+    "secret.plugin.windline-search-parallel.read",
+    "secret.plugin.windline-search-parallel.write",
+    "secret.plugin.windline-search-parallel.delete",
     "settings.providers.windline-search-parallel.read",
     "settings.providers.windline-search-parallel.write"
   ],

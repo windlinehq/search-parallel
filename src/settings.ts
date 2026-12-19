@@ -1,3 +1,4 @@
+import { destination, isLink, readSecretValue, removeSecret, stageSecret, type SecretLink } from "./secrets";
 import { createSettingsProvider, type PluginContext, type SettingsIssue } from "@windline/sdk";
 import { readFile, rename, writeFile, unlink } from "node:fs/promises";
 import { join } from "node:path";
@@ -74,10 +75,13 @@ function validate(patch: Readonly<Record<string, unknown>>): SettingsIssue[] {
 
 export async function openSettings(context: PluginContext) {
   const file = join(context.dataDir, "settings.json");
-  let values: Partial<Config> & { apiKey?: string } = {};
+  type Saved = Partial<Config> & { apiKey?: string; keyRef?: SecretLink };
+  let values: Saved = {};
   try {
     values = JSON.parse(await readFile(file, "utf8"));
-    if (!values || typeof values !== "object" || Array.isArray(values) || validate(values).length)
+    const { keyRef, ...rest } = values;
+    if (typeof values !== "object" || Array.isArray(values) || validate(rest).length ||
+        (keyRef !== undefined && (!isLink(keyRef) || values.apiKey !== undefined)))
       throw new Error("Invalid saved search settings.");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT")
@@ -93,6 +97,41 @@ export async function openSettings(context: PluginContext) {
     throw new Error("Expected an HTTP(S) API base URL without credentials, query, or fragment.");
   const live = { kind: "input", mode: "live" } as const;
   const override = (key: keyof Config) => (values[key] === undefined ? {} : { value: values[key] });
+  async function persist(next: Saved, changeKey: boolean, migrate = false) {
+    const old = values.keyRef;
+    let staged: SecretLink | undefined;
+    if (changeKey) {
+      delete next.keyRef;
+      if (next.apiKey) {
+        const target = destination(context, old, migrate);
+        if (target) {
+          staged = await stageSecret(context, target, "search-api-key", next.apiKey);
+          next.keyRef = staged;
+          delete next.apiKey;
+        }
+      } else if (old) {
+        destination(context, old);
+      }
+    }
+    const temp = file + "." + crypto.randomUUID();
+    try {
+      await writeFile(temp, JSON.stringify(next), { mode: 0o600, flag: "wx" });
+      // A separate migration CLI can update settings while this runtime is alive.
+      const disk = await readFile(file, "utf8").catch(error => {
+        if (error.code === "ENOENT") return "{}";
+        throw error;
+      });
+      if (JSON.stringify(JSON.parse(disk)) !== JSON.stringify(values)) throw new Error("Search settings changed. Restart and retry.");
+      await rename(temp, file);
+    } catch (error) {
+      if (staged) await removeSecret(context, staged).catch(() => {});
+      throw error;
+    } finally {
+      await unlink(temp).catch(() => {});
+    }
+    if (changeKey && old) await removeSecret(context, old).catch(() => context.log("Previous search credential needs manual cleanup."));
+  }
+
   const settings = createSettingsProvider(context, {
     title: provider.label + " Search",
     items: () => [
@@ -101,7 +140,7 @@ export async function openSettings(context: PluginContext) {
         id: "apiKey",
         label: "API key",
         type: "secret",
-        isSet: !!values.apiKey,
+        isSet: !!(values.apiKey || values.keyRef),
         description: apiKeySecret ? "Clear to use the configured Windline secret." : `Clear to use ${env}.`,
       },
       {
@@ -177,13 +216,7 @@ export async function openSettings(context: PluginContext) {
     validate,
     async commit(patch) {
       const next = { ...values, ...patch };
-      const temp = file + "." + crypto.randomUUID();
-      try {
-        await writeFile(temp, JSON.stringify(next), { mode: 0o600, flag: "wx" });
-        await rename(temp, file);
-      } finally {
-        await unlink(temp).catch(() => {});
-      }
+      await persist(next, Object.hasOwn(patch, "apiKey"));
       const wasEnabled = values.researchEnabled ?? startup.researchEnabled;
       values = next;
       const enabled = values.researchEnabled ?? startup.researchEnabled;
@@ -208,7 +241,15 @@ export async function openSettings(context: PluginContext) {
       }
       return result;
     },
+    async migrateSecrets() {
+      if (!values.apiKey) return 0;
+      const next = { ...values };
+      await persist(next, true, true);
+      values = next;
+      return 1;
+    },
     async key() {
+      if (values.keyRef) return (await readSecretValue(context, values.keyRef)).trim();
       if (values.apiKey) return values.apiKey.trim();
       if (!apiKeySecret) return process.env[env]?.trim();
       const providers = context.scopes.providers("secret@1");
