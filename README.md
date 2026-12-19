@@ -37,12 +37,20 @@ apiKeyEnv = "PARALLEL_API_KEY"
 baseUrl = "https://api.parallel.ai"
 mode = "fast"
 numResults = 8
+includeDomains = []
+excludeDomains = []
+researchEnabled = true
+researchEffort = "medium"
 maxCharacters = 2000
 timeoutMs = 30000
 extendedTimeoutMs = 120000
 ```
 
 Use a trusted API base URL because it receives the key. Settings can override the mode, result count, excerpt size and timeouts for future calls. The extended timeout applies to `web_research`. Character limits range from 100 to 50,000. Page text and synthesized answers default to four times the excerpt size, capped at 50,000.
+
+Save **Domains to include** and **Domains to exclude** to set defaults for `web_search`. Each list accepts up to 100 unique hostnames such as `docs.example.org`. If a call supplies either domain filter, its filters replace both defaults for that call. These settings do not restrict access to sites.
+
+Turn off **Enable web research** to hide `web_research` and reject new calls immediately. Calls already running continue. Set **Default research effort** to `low`, `medium` or `high`. An explicit `effort` takes precedence for that request.
 
 ## Development
 

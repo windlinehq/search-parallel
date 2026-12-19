@@ -18,13 +18,13 @@ export const extra: Definition = {
     query: { type: "string", pattern: "\\S", maxLength: 8192 },
     effort: { type: "string", enum: ["low", "medium", "high"] },
   },
-  async execute({ query, effort = "medium", maxCharacters }, config, http, signal) {
+  async execute({ query, effort, maxCharacters }, config, http, signal) {
     const res = (await http.post(
       "/v1/responses",
       {
         model: "parallel",
         input: query,
-        reasoning: { effort },
+        reasoning: { effort: effort ?? config.researchEffort },
       },
       signal,
     )) as { output: { type: string; content?: Part[] }[] };

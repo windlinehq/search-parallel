@@ -24,3 +24,11 @@ test("research uses bearer auth, ignores intermediate items and deduplicates cit
   expect(seen[0]?.headers.get("authorization")).toBe("Bearer k-123");
   expect(result).toBe("Answer\n\n[1] Source\nhttps://a.test");
 });
+
+test("research sends the configured default effort when omitted", async () => {
+  const { client, seen } = fakeApi(() => ({
+    output: [{ type: "message", content: [{ type: "output_text", text: "Answer" }] }],
+  }));
+  await extra.execute({ query: "topic" }, { ...defaults, researchEffort: "low" }, client, AbortSignal.timeout(500));
+  expect(seen[0]?.body.reasoning).toEqual({ effort: "low" });
+});
