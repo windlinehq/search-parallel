@@ -50,7 +50,10 @@ test("Core loads the plugin and routes deferred calls to a local API", async () 
     const core = await startCore({ home, log() {} });
     try {
       expect(core.rejected).toEqual([]);
-      expect(ctx.config.get()).toMatchObject({ baseUrl: server.url.href, apiKeyEnv: "TEST_SEARCH_KEY" });
+      const description = await ctx.config.describe(core.getRootCliToken(), name);
+      expect(description.values).toMatchObject({ includeDomains: ["example.test"], researchEffort: "low" });
+      expect(description.values).not.toHaveProperty("baseUrl");
+      expect(description.values).not.toHaveProperty("apiKeyEnv");
       const call = (method: string, ...args: unknown[]) => ctx.scopes.call("tools@1", name, method, ...args);
       const specs = (await call("listTools")) as ToolSpec[];
       expect(specs.map((spec) => spec.name)).toEqual(["web_search", "web_fetch", extra.name]);
