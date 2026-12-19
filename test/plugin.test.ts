@@ -1,30 +1,40 @@
-import { vault } from "./vault";
 import { expect, test } from "bun:test";
-import { mkdtempDisposable, stat } from "node:fs/promises";
+import { mkdtempDisposable } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { PluginContext } from "@windline/sdk";
-import { openSettings } from "../src/settings";
-import { provider } from "../src/provider";
+import type { ConfigRecord, PluginContext, PluginDefinition, ToolsScopeProvider } from "@windline/sdk";
+import { readConfig, validateConfig } from "../src/config";
+import { resolveApiKey } from "../src/secrets";
 import { tools } from "../src/runs";
 import { extra } from "../src/extra";
 import { kernel } from "./fixture";
+import { configHandle } from "./context";
+import { vault } from "./vault";
+import { fakeApi, searchTool } from "./helpers";
 
 const caller = { caller: "plugin:agent" };
 const stranger = { caller: "plugin:other" };
-const name = "windline-search-" + provider.id;
+const name = "windline-search-parallel";
 const proof = { delegation: "test" };
 
-function context(dataDir: string, baseUrl: string): PluginContext {
-  return {
+function context(
+  dataDir: string,
+  baseUrl: string,
+  values: ConfigRecord = {},
+  scopes?: PluginContext["scopes"],
+) {
+  const config = configHandle({ baseUrl, apiKeyEnv: "WINDLINE_TEST_UNUSED_KEY", ...values });
+  const events: unknown[] = [];
+  const ctx = {
     name,
     dataDir,
-    config: { baseUrl, apiKeyEnv: "WINDLINE_TEST_UNUSED_KEY" },
+    config,
+    scopes: scopes ?? { providers: () => [], call: async () => { throw new Error("No secret provider."); } },
     permissions: {
-      check: ({ principal }: { principal?: string }) => ({
-        allowed: principal !== stranger.caller,
-        userId: "owner",
-      }),
+      check(input: { principal?: string; userId?: string }) {
+        const denied = input.principal === stranger.caller || input.userId === "denied";
+        return { allowed: !denied, userId: input.userId ?? "owner" };
+      },
     },
     tokens: {
       verifyDelegation(value: string) {
@@ -32,34 +42,16 @@ function context(dataDir: string, baseUrl: string): PluginContext {
         return { userId: "owner", plugin: name };
       },
     },
-    async emit() {
+    async emit(_scope: string, _event: string, data: unknown) {
+      events.push(data);
       return { cancelled: false, errors: [], cancels: [] };
     },
   } as unknown as PluginContext;
+  return { ctx, config, events };
 }
 
-async function saveKey(settings: Awaited<ReturnType<typeof openSettings>>, value: string) {
-  const scope = settings.scope;
-  const opened = await scope.open(caller, proof);
-  if (!opened.ok) throw new Error(opened.code);
-  const { sessionId, revision } = opened.snapshot;
-  const changed = await scope.change(caller, {
-    ...proof,
-    sessionId,
-    revision,
-    inputId: "apiKey",
-    mode: "live",
-    op: "set",
-    value,
-  });
-  if (!changed.ok) throw new Error(changed.code);
-  const saved = await scope.save(caller, { ...proof, sessionId, revision: changed.snapshot.revision });
-  expect(saved.ok).toBe(true);
-  expect(JSON.stringify([opened, changed, saved])).not.toContain(value);
-}
-
-test("settings persist privately, rotate live and authenticate search", async () => {
-  await using tmp = await mkdtempDisposable(join(tmpdir(), "search-"));
+test("tool runs authenticate with the live environment key and keep credentials out of records", async () => {
+  await using tmp = await mkdtempDisposable(join(tmpdir(), "search-parallel-"));
   const headers: (string | null)[] = [];
   using server = Bun.serve({
     hostname: "127.0.0.1",
@@ -69,13 +61,10 @@ test("settings persist privately, rotate live and authenticate search", async ()
       return Response.json(kernel.reply);
     },
   });
-  const ctx = context(tmp.path, server.url.href);
-  const initial = await openSettings(ctx);
-  await saveKey(initial, "kernel-key");
-  initial.dispose();
-  expect((await stat(join(tmp.path, "settings.json"))).mode & 0o777).toBe(0o600);
-  const settings = await openSettings(ctx);
-  const runs = tools(ctx, settings);
+  const { ctx } = context(tmp.path, server.url.href, { apiKeyEnv: "WINDLINE_SEARCH_TEST_KEY" });
+  const previous = process.env.WINDLINE_SEARCH_TEST_KEY;
+  process.env.WINDLINE_SEARCH_TEST_KEY = "kernel-key";
+  const runs = tools(ctx);
   try {
     const scope = runs.scope;
     const req = { callId: "first", name: "web_search", input: { query: "test" }, sessionId: "a" };
@@ -86,55 +75,53 @@ test("settings persist privately, rotate live and authenticate search", async ()
     expect(await scope.listToolRuns(stranger)).toEqual([]);
     expect(await scope.listToolRuns(caller, { sessionId: "b" })).toEqual([]);
     expect(await scope.getToolRun(caller, req.callId)).toMatchObject({ status: "completed", result });
-    await saveKey(settings, "another-key");
+    process.env.WINDLINE_SEARCH_TEST_KEY = "another-key";
     await scope.invokeTool(caller, { ...req, callId: "second" });
     expect(headers).toEqual([kernel.authValue, kernel.authValue.replace("kernel-key", "another-key")]);
     expect(JSON.stringify(await scope.listToolRuns(caller))).not.toContain("kernel-key");
+    expect(JSON.stringify(ctx.config.get())).not.toContain("kernel-key");
   } finally {
     await runs.close();
-    settings.dispose();
+    if (previous === undefined) delete process.env.WINDLINE_SEARCH_TEST_KEY;
+    else process.env.WINDLINE_SEARCH_TEST_KEY = previous;
   }
 });
 
 test("validates arguments, delegation and tool identity before dispatch", async () => {
-  await using tmp = await mkdtempDisposable(join(tmpdir(), "search-"));
-  const ctx = context(tmp.path, "http://127.0.0.1:1");
-  const settings = await openSettings(ctx);
-  const runs = tools(ctx, settings);
+  await using tmp = await mkdtempDisposable(join(tmpdir(), "search-parallel-"));
+  const { ctx } = context(tmp.path, "http://127.0.0.1:1");
+  const runs = tools(ctx);
   const scope = runs.scope;
   try {
     const req = { name: "web_search", callId: "check", input: { query: "test" } };
     expect((await scope.invokeTool(caller, { ...req, name: "other" })).errorCode).toBe("TOOL_NOT_FOUND");
-    expect((await scope.invokeTool(caller, { ...req, delegation: "bad" })).errorCode).toBe(
-      "TOOL_PERMISSION_DENIED",
-    );
+    expect((await scope.invokeTool(caller, { ...req, delegation: "bad" })).errorCode).toBe("TOOL_PERMISSION_DENIED");
     expect((await scope.invokeTool(caller, { ...req, ...proof, ownerUserId: "someone" })).errorCode).toBe(
       "TOOL_PERMISSION_DENIED",
     );
     for (const input of [{ query: " " }, { query: "q", numResults: 99 }, { query: "q", apiKey: "key" }])
       expect((await scope.invokeTool(caller, { ...req, input })).errorCode).toBe("TOOL_INVALID_INPUT");
-    for (const urls of [
-      [],
-      ["file:///tmp/a"],
-      ["https://user:pass@example.org"],
-      Array(11).fill("https://example.org"),
-    ])
+    for (const urls of [[], ["file:///tmp/a"], ["https://user:pass@example.org"], Array(11).fill("https://example.org")])
       expect((await scope.invokeTool(caller, { ...req, name: "web_fetch", input: { urls } })).errorCode).toBe(
         "TOOL_INVALID_INPUT",
       );
     expect(await scope.listToolRuns(caller)).toEqual([]);
   } finally {
     await runs.close();
-    settings.dispose();
   }
 });
 
-test("owner cancellation, timeout, caller signal and unload interrupt pending credential lookup", async () => {
-  await using tmp = await mkdtempDisposable(join(tmpdir(), "search-"));
-  const ctx = context(tmp.path, "http://127.0.0.1:1");
-  const settings = await openSettings(ctx);
-  settings.key = () => new Promise(() => {});
-  const runs = tools(ctx, settings);
+test("owner cancellation, timeout, caller signal and unload interrupt pending secret lookup", async () => {
+  await using tmp = await mkdtempDisposable(join(tmpdir(), "search-parallel-"));
+  const scopes = {
+    providers: () => ["vault"],
+    call: (...args: unknown[]) => {
+      expect(args).toEqual(["secret@1", "vault", "get", { id: "search-key" }]);
+      return new Promise(() => {});
+    },
+  } as unknown as PluginContext["scopes"];
+  const { ctx } = context(tmp.path, "http://127.0.0.1:1", { apiKeySecret: "secret:search-key:vault" }, scopes);
+  const runs = tools(ctx);
   try {
     const req = { name: "web_search", callId: "cancel", input: { query: "test" } };
     const first = runs.scope.invokeTool(caller, req);
@@ -149,179 +136,137 @@ test("owner cancellation, timeout, caller signal and unload interrupt pending cr
     await runs.close();
     expect((await last).errorCode).toBe("TOOL_PROVIDER_UNLOADED");
   } finally {
-    settings.dispose();
-  }
-});
-
-test("resolves an explicitly selected secret on demand and keeps the key out of config", async () => {
-  await using tmp = await mkdtempDisposable(join(tmpdir(), "search-"));
-  const ctx = context(tmp.path, "http://127.0.0.1:1");
-  let key = "first";
-  Object.assign(ctx, {
-    config: { apiKeySecret: "secret:search-key:vault" },
-    scopes: {
-      providers: () => ["other", "vault"],
-      async call(...args: unknown[]) {
-        expect(args).toEqual(["secret@1", "vault", "get", { id: "search-key" }]);
-        return { value: key };
-      },
-    },
-  });
-  const settings = await openSettings(ctx);
-  try {
-    expect(await settings.key()).toBe("first");
-    key = "second";
-    expect(await settings.key()).toBe("second");
-    expect(settings.current()).not.toHaveProperty("apiKey");
-  } finally {
-    settings.dispose();
-  }
-});
-
-test("API errors and redirects never echo keys or forward credentials", async () => {
-  await using tmp = await mkdtempDisposable(join(tmpdir(), "search-"));
-  const requests: string[] = [];
-  using server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    fetch(req) {
-      requests.push(new URL(req.url).pathname);
-      if (requests.length === 1) return new Response("secret-api-key", { status: 401 });
-      return Response.redirect(new URL("/elsewhere", req.url), 307);
-    },
-  });
-  const ctx = context(tmp.path, server.url.href);
-  const settings = await openSettings(ctx);
-  settings.key = async () => "secret-api-key";
-  const runs = tools(ctx, settings);
-  try {
-    for (const callId of ["auth", "redirect"]) {
-      const result = await runs.scope.invokeTool(caller, { callId, name: "web_search", input: { query: "test" } });
-      expect(result.errorCode).toBe("TOOL_EXECUTION_ERROR");
-      expect(JSON.stringify(result)).not.toContain("secret-api-key");
-    }
-    expect(requests).toEqual([kernel.searchPath, kernel.searchPath]);
-  } finally {
     await runs.close();
-    settings.dispose();
   }
 });
 
-test("domain defaults validate before save, persist and restore the startup list", async () => {
-  await using tmp = await mkdtempDisposable(join(tmpdir(), "search-"));
-  const ctx = context(tmp.path, "http://127.0.0.1:1");
-  Object.assign(ctx.config, { includeDomains: ["docs.example.org"] });
-  const settings = await openSettings(ctx);
-  const opened = await settings.scope.open(caller, proof);
-  if (!opened.ok) throw new Error(opened.code);
-  let { snapshot } = opened;
-  const edit = () => ({ ...proof, sessionId: snapshot.sessionId, revision: snapshot.revision });
-  for (const value of [["https://example.org"], ["a.test", "A.TEST"], ["news.example.org"]]) {
-    const result = await settings.scope.change(caller, {
-      ...edit(), mode: "configured", inputId: "includeDomains", op: "set", value,
-    });
-    if (!result.ok) throw new Error(result.code);
-    snapshot = result.snapshot;
-    expect(snapshot.issues.length).toBe(value[0] === "news.example.org" ? 0 : 1);
-  }
-  expect(settings.current().includeDomains).toEqual(["docs.example.org"]);
-  expect((await settings.scope.save(caller, edit())).ok).toBe(true);
-  settings.dispose();
-  const reopened = await openSettings(ctx);
-  expect(reopened.current().includeDomains).toEqual(["news.example.org"]);
-  const session = await reopened.scope.open(caller, proof);
-  if (!session.ok) throw new Error(session.code);
-  snapshot = session.snapshot;
-  const changed = await reopened.scope.change(caller, {
-    ...edit(), mode: "configured", inputId: "includeDomains", op: "clear",
-  });
-  if (!changed.ok) throw new Error(changed.code);
-  snapshot = changed.snapshot;
-  expect((await reopened.scope.save(caller, edit())).ok).toBe(true);
-  expect(reopened.current().includeDomains).toEqual(["docs.example.org"]);
-  reopened.dispose();
+test("resolves an explicitly selected secret on demand without exposing its value", async () => {
+  await using tmp = await mkdtempDisposable(join(tmpdir(), "search-parallel-"));
+  const store = vault();
+  const { ctx, config } = context(
+    tmp.path,
+    "http://127.0.0.1:1",
+    { apiKeySecret: "secret:search-key:vault" },
+    store.scopes,
+  );
+  const ref = await store.scopes.call("secret@1", "vault", "put", {
+    name: "external-fixture",
+    value: "first",
+    scope: { kind: "plugin", plugin: name },
+    ifNotExists: true,
+  }) as { id: string };
+  config.set({ ...config.get(), apiKeySecret: `secret:${ref.id}:vault` });
+  expect(await resolveApiKey(ctx, readConfig(config.get()))).toBe("first");
+  store.values.set(ref.id, "second");
+  expect(await resolveApiKey(ctx, readConfig(config.get()))).toBe("second");
+  expect(JSON.stringify(config.get())).not.toContain("second");
 });
 
-test("disabling research removes the tool and blocks direct calls before credential lookup", async () => {
-  await using tmp = await mkdtempDisposable(join(tmpdir(), "search-"));
-  const ctx = context(tmp.path, "http://127.0.0.1:1");
-  const events: unknown[] = [];
-  Object.assign(ctx, {
-    async emit(scope: string, event: string, data: unknown) {
-      if (scope === "tools@1" && event === "ToolsChanged") events.push(data);
-      return { cancelled: false, errors: [], cancels: [] };
-    },
-  });
-  const settings = await openSettings(ctx);
-  const runs = tools(ctx, settings);
-  let lookups = 0;
-  settings.key = async () => { lookups++; return "test"; };
+test("config action stores a write-only key and advertises only safe secret references", async () => {
+  await using tmp = await mkdtempDisposable(join(tmpdir(), "search-parallel-"));
+  const store = vault();
+  const { ctx, config } = context(tmp.path, "http://127.0.0.1:1", {}, store.scopes);
+  let invalidated = "";
+  config.onInvalidate((plugin) => { invalidated = plugin; });
+  const plugin = (await import("../src/index")).default as PluginDefinition;
+  await plugin.init(ctx);
   try {
-    const opened = await settings.scope.open(caller, proof);
-    if (!opened.ok) throw new Error(opened.code);
-    let { snapshot } = opened;
-    const change = async (inputId: string, value: boolean | number | string) => {
-      const result = await settings.scope.change(caller, {
-        ...proof, sessionId: snapshot.sessionId, revision: snapshot.revision, mode: "live", inputId, op: "set", value,
-      });
-      if (!result.ok) throw new Error(result.code);
-      snapshot = result.snapshot;
-    };
-    await change("researchEnabled", false);
-    expect((await runs.scope.listTools(caller)).map(t => t.name)).toEqual(["web_search", "web_fetch"]);
-    expect(await runs.scope.getTool(caller, extra.name)).toBeNull();
-    const request = { name: extra.name, callId: "disabled", input: { query: "topic" } };
-    expect((await runs.scope.invokeTool(caller, request)).errorCode).toBe("TOOL_NOT_FOUND");
-    expect(lookups).toBe(0);
-    await change("researchEnabled", true);
-    expect(await runs.scope.getTool(caller, extra.name)).toMatchObject({ name: extra.name });
+    const query = { values: config.get(), userId: "owner" };
+    const details = await plugin.config?.describe?.(query);
+    expect(details?.actions?.[0]).toMatchObject({ id: "store-api-key" });
+    expect(details?.actions?.[0]?.input?.properties).toMatchObject({
+      apiKey: { writeOnly: true },
+    });
+    expect(JSON.stringify(details)).not.toContain("parallel-private-key");
+
+    await plugin.config?.action?.({
+      ...query,
+      id: "store-api-key",
+      input: { provider: "vault", apiKey: "parallel-private-key" },
+    });
+    expect(store.values.size).toBe(1);
+    expect([...store.values.values()]).toEqual(["parallel-private-key"]);
+    expect(invalidated).toBe(name);
+    expect(JSON.stringify(config.get())).not.toContain("parallel-private-key");
+
+    await plugin.config?.action?.({
+      ...query,
+      id: "store-api-key",
+      input: { provider: "vault", apiKey: "parallel-rotated-key" },
+    });
+    expect(store.values.size).toBe(1);
+    expect([...store.values.values()]).toEqual(["parallel-rotated-key"]);
+
+    const refreshed = await plugin.config?.describe?.({ values: config.get(), userId: "owner" });
+    const option = refreshed?.options?.parallelApiKeys.find((item) => item.label === "Parallel API key (vault)");
+    expect(option?.value).toBe(`secret:${[...store.values.keys()][0]}:vault`);
+    expect(JSON.stringify(refreshed)).not.toContain("parallel-rotated-key");
+    config.set({ ...config.get(), apiKeySecret: option?.value as string });
+    expect(await resolveApiKey(ctx, readConfig(config.get()))).toBe("parallel-rotated-key");
+  } finally {
+    await plugin.unload?.();
+  }
+});
+
+test("config actions recheck user access and current secret providers", async () => {
+  await using tmp = await mkdtempDisposable(join(tmpdir(), "search-parallel-"));
+  const store = vault();
+  const { ctx } = context(tmp.path, "http://127.0.0.1:1", {}, store.scopes);
+  const { runConfigurationAction } = await import("../src/secrets");
+  await expect(
+    runConfigurationAction(ctx, {
+      id: "store-api-key",
+      input: { provider: "missing", apiKey: "key" },
+      values: ctx.config.get(),
+      userId: "owner",
+    }),
+  ).rejects.toThrow("unavailable or read-only");
+  await expect(
+    runConfigurationAction(ctx, {
+      id: "store-api-key",
+      input: { provider: "vault", apiKey: "key" },
+      values: ctx.config.get(),
+      userId: "denied",
+    }),
+  ).rejects.toThrow("not allowed");
+  expect(store.values.size).toBe(0);
+});
+
+test("domain defaults and config validation retain host and endpoint rules", async () => {
+  expect(() => validateConfig({ includeDomains: ["docs.example.org", "DOCS.EXAMPLE.ORG"] })).toThrow();
+  expect(() => validateConfig({ baseUrl: "https://user:pass@example.org" })).toThrow();
+  expect(() => validateConfig({ apiKeySecret: "raw-api-key" })).toThrow();
+
+  const config = readConfig({ includeDomains: ["docs.example.org"] });
+  const { client, seen } = fakeApi(() => ({ results: [] }));
+  await searchTool(client, config).invoke({ query: "topic" });
+  expect(seen[0]?.body).toHaveProperty("advanced_settings.source_policy.include_domains", ["docs.example.org"]);
+  expect(config.researchEnabled).toBe(true);
+});
+
+test("research configuration changes preserve ToolsChanged events and tool availability", async () => {
+  await using tmp = await mkdtempDisposable(join(tmpdir(), "search-parallel-"));
+  const { ctx, config, events } = context(tmp.path, "http://127.0.0.1:1");
+  const plugin = (await import("../src/index")).default as PluginDefinition;
+  await plugin.init(ctx);
+  const scope = plugin.scopes?.["tools@1"] as unknown as ToolsScopeProvider;
+  try {
+    expect((await scope.listTools(caller)).map((tool) => tool.name)).toEqual(["web_search", "web_fetch", extra.name]);
+    await config.set({ ...config.get(), researchEnabled: false });
+    expect((await scope.listTools(caller)).map((tool) => tool.name)).toEqual(["web_search", "web_fetch"]);
+    expect(await scope.getTool(caller, extra.name)).toBeNull();
+    const disabled = await scope.invokeTool(caller, { name: extra.name, callId: "disabled", input: { query: "topic" } });
+    expect(disabled.errorCode).toBe("TOOL_NOT_FOUND");
+    await config.set({ ...config.get(), researchEnabled: true });
+    expect(await scope.getTool(caller, extra.name)).toMatchObject({ name: extra.name });
+    await config.set({ ...config.get(), researchEffort: "low" });
+    expect(await scope.getTool(caller, extra.name)).toMatchObject({ inputSchema: { properties: { effort: { default: "low" } } } });
     expect(events).toEqual([
       { provider: name, reason: "removed", added: [], removed: [extra.name] },
       { provider: name, reason: "added", added: [extra.name], removed: [] },
+      { provider: name, reason: "updated", added: [], removed: [] },
     ]);
-    await change("researchEffort", "low");
-    expect(await runs.scope.getTool(caller, extra.name)).toMatchObject({
-      inputSchema: { properties: { effort: { default: "low" } } },
-    });
   } finally {
-    await runs.close();
-    settings.dispose();
+    await plugin.unload?.();
   }
-});
-
-test("managed keys verify before migration, stay pinned, rotate and clear", async () => {
-  await using tmp = await mkdtempDisposable(join(tmpdir(), "search-secret-"));
-  const ctx = context(tmp.path, "http://127.0.0.1:1");
-  const file = Bun.file(join(tmp.path, "settings.json"));
-  const initial = await openSettings(ctx);
-  await saveKey(initial, "local-fixture-token");
-  const bad = vault();
-  bad.failVerification();
-  Object.assign(ctx, { scopes: bad.scopes });
-  await expect(initial.migrateSecrets()).rejects.toThrow();
-  expect(await initial.key()).toBe("local-fixture-token");
-  expect(bad.values.size).toBe(0);
-  const store = vault();
-  Object.assign(ctx, { scopes: store.scopes });
-  expect(await initial.migrateSecrets()).toBe(1);
-  expect(await initial.migrateSecrets()).toBe(0);
-  initial.dispose();
-  expect(await file.text()).not.toContain("local-fixture-token");
-  const settings = await openSettings(ctx);
-  expect(await settings.key()).toBe("local-fixture-token");
-  await saveKey(settings, "new-fixture-token");
-  expect([...store.values.values()]).toEqual(["new-fixture-token"]);
-  expect(await file.text()).not.toContain("new-fixture-token");
-  store.providers.pop();
-  await expect(settings.key()).rejects.toThrow();
-  store.providers.push("vault");
-  const opened = await settings.scope.open(caller, proof);
-  if (!opened.ok) throw new Error(opened.code);
-  const { sessionId, revision } = opened.snapshot;
-  const result = await settings.scope.change(caller, {
-    ...proof, sessionId, revision, inputId: "apiKey", mode: "live", op: "clear",
-  });
-  expect(result.ok).toBeTrue();
-  expect(store.values.size).toBe(0);
-  settings.dispose();
 });

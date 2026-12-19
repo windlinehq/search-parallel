@@ -1,6 +1,7 @@
 import type { Definition } from "./tools";
 import { clip, formatHits } from "./format";
 import { ProviderError } from "./http";
+import type { Config } from "./config";
 
 interface Part {
   type: string;
@@ -18,7 +19,7 @@ export const extra: Definition = {
     query: { type: "string", pattern: "\\S", maxLength: 8192 },
     effort: { type: "string", enum: ["low", "medium", "high"] },
   },
-  async execute({ query, effort, maxCharacters }, config, http, signal) {
+  async execute({ query, effort, maxCharacters }, config: Config, http, signal) {
     const res = (await http.post(
       "/v1/responses",
       {

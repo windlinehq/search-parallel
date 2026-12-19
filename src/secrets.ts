@@ -1,50 +1,193 @@
-import type { PluginContext } from "@windline/sdk";
+import {
+  configPermissions,
+  secretPermissions,
+  type ConfigAction,
+  type ConfigDetails,
+  type ConfigInvocation,
+  type ConfigQuery,
+  type PluginContext,
+  type SecretMetadata,
+  type SecretProviderInfo,
+} from "@windline/sdk";
+import { isSecretReference, parseSecretReference, type Config } from "./config";
 
-export type SecretLink = { provider: string; id: string };
+const secretName = "search-parallel-api-key";
+const secretScope = (plugin: string) => ({ kind: "plugin" as const, plugin });
+const secretPermission = (context: PluginContext, operation: "read" | "write" | "list" | "rotate") =>
+  secretPermissions.plugin(context.name, operation);
+const pluginPrincipal = (context: PluginContext) => `plugin:${context.name}`;
 
-export function isLink(value: unknown): value is SecretLink {
-  const ref = value as SecretLink | undefined;
-  return typeof ref?.provider === "string" && !!ref.provider && typeof ref.id === "string" && !!ref.id;
+async function secretCall<T>(context: PluginContext, providerName: string, method: string, input?: unknown): Promise<T> {
+  return (await context.scopes.call("secret@1", providerName, method, ...(input === undefined ? [] : [input]))) as T;
 }
 
-// Pin managed credentials to their original provider, even if discovery changes.
-export function destination(ctx: PluginContext, previous?: SecretLink, required = false) {
-  const names = ctx.scopes?.providers("secret@1") ?? [];
-  if (previous && names.includes(previous.provider)) return previous.provider;
-  if (!previous) {
-    if (names.includes("windline-localsecret")) return "windline-localsecret";
-    if (names.length === 1) return names[0];
-    if (!names.length && !required) return undefined;
+function hasPermission(context: PluginContext, permission: string, userId?: string): boolean {
+  return context.permissions.check(
+    userId !== undefined ? { userId, permission } : { principal: pluginPrincipal(context), permission },
+  ).allowed;
+}
+
+export async function resolveApiKey(context: PluginContext, config: Config): Promise<string | undefined> {
+  if (config.apiKeySecret) {
+    const reference = parseSecretReference(config.apiKeySecret);
+    if (!reference) throw new Error("Configured API key reference is invalid.");
+    const providers = context.scopes.providers("secret@1");
+    const providerName = reference.provider ?? (providers.length === 1 ? providers[0] : undefined);
+    if (!providerName || !providers.includes(providerName)) throw new Error("Configured API key secret is unavailable.");
+    try {
+      const result = await secretCall<{ value?: unknown }>(context, providerName, "get", { id: reference.id });
+      if (typeof result.value !== "string" || !result.value.trim()) throw new Error();
+      return result.value.trim();
+    } catch {
+      throw new Error("Could not read the configured API key secret.");
+    }
   }
-  throw new Error("No unambiguous secret provider is available.");
+  const value = process.env[config.apiKeyEnv]?.trim();
+  return value || undefined;
 }
 
-export async function readSecretValue(ctx: PluginContext, ref: SecretLink): Promise<string> {
-  try {
-    const result = await ctx.scopes.call("secret@1", destination(ctx, ref)!, "get", { id: ref.id }) as { value: unknown };
-    if (typeof result.value === "string" && result.value) return result.value;
-  } catch { /* Provider errors may contain sensitive details. */ }
-  throw new Error("Could not read the saved credential.");
+async function listManagedKeys(context: PluginContext): Promise<Array<{ provider: string; metadata: SecretMetadata }>> {
+  if (!hasPermission(context, secretPermission(context, "list"))) return [];
+  const result: Array<{ provider: string; metadata: SecretMetadata }> = [];
+  for (const providerName of context.scopes.providers("secret@1")) {
+    try {
+      const entries = await secretCall<SecretMetadata[]>(context, providerName, "list", {
+        scope: secretScope(context.name),
+        prefix: secretName,
+      });
+      for (const metadata of entries) {
+        if (
+          metadata?.name === secretName &&
+          metadata.scope?.kind === "plugin" &&
+          metadata.scope.plugin === context.name &&
+          typeof metadata.id === "string"
+        )
+          result.push({ provider: providerName, metadata });
+      }
+    } catch {
+      // A missing or unavailable optional secret provider contributes no choices.
+    }
+  }
+  return result;
 }
 
-export async function removeSecret(ctx: PluginContext, ref: SecretLink) {
-  try {
-    await ctx.scopes.call("secret@1", destination(ctx, ref)!, "delete", { id: ref.id });
-  } catch { throw new Error("Could not remove the saved credential."); }
+async function writableProviders(context: PluginContext): Promise<string[]> {
+  if (!hasPermission(context, secretPermission(context, "write"))) return [];
+  const names: string[] = [];
+  for (const providerName of context.scopes.providers("secret@1")) {
+    try {
+      const info = await secretCall<SecretProviderInfo | null>(context, providerName, "describe");
+      if (info?.readOnly === true) continue;
+      names.push(providerName);
+    } catch {
+      // A provider without describe() can still be checked by the write call itself.
+      names.push(providerName);
+    }
+  }
+  return names;
 }
 
-// Stage and verify a fresh value before atomically replacing the local record.
-export async function stageSecret(ctx: PluginContext, provider: string, label: string, value: string) {
-  let ref: SecretLink | undefined;
+function actionFor(providers: string[]): ConfigAction | undefined {
+  if (!providers.length) return undefined;
+  return {
+    id: "store-api-key",
+    title: "Store Parallel API key",
+    description: "Save or rotate a key in secret@1. The key is never returned to clients.",
+    group: "Connection",
+    input: {
+      type: "object",
+      additionalProperties: false,
+      required: ["provider", "apiKey"],
+      properties: {
+        provider: { type: "string", title: "Secret provider", enum: providers },
+        apiKey: { type: "string", title: "API key", minLength: 1, maxLength: 65_536, writeOnly: true },
+      },
+    },
+  };
+}
+
+export async function describeConfiguration(context: PluginContext, query: ConfigQuery): Promise<ConfigDetails> {
+  const listed = await listManagedKeys(context);
+  const options: NonNullable<ConfigDetails["options"]>[string][number][] = [
+    { value: null, label: "Use environment variable" },
+    ...listed.map(({ provider: providerName, metadata }) => ({
+      value: `secret:${metadata.id}:${providerName}`,
+      label: `Parallel API key (${providerName})`,
+    })),
+  ];
+
+  const committed = context.config.get().apiKeySecret;
+  if (
+    isSecretReference(committed) &&
+    !options.some((option) => option.value === committed)
+  )
+    options.push({ value: committed, label: "Current configured secret" });
+
+  const providers = hasPermission(context, configPermissions.action(context.name, "store-api-key"), query.userId)
+    ? await writableProviders(context)
+    : [];
+  const action = actionFor(providers);
+  return {
+    options: { parallelApiKeys: options },
+    actions: action ? [action] : [],
+  };
+}
+
+export async function runConfigurationAction(context: PluginContext, invocation: ConfigInvocation): Promise<void> {
+  if (invocation.id !== "store-api-key") throw new Error("Unknown Parallel search configuration action.");
+  if (!hasPermission(context, configPermissions.action(context.name, invocation.id), invocation.userId))
+    throw new Error("You are not allowed to change the Parallel API key.");
+
+  const input = invocation.input;
+  const providerName = input.provider;
+  const apiKey = input.apiKey;
+  if (
+    typeof providerName !== "string" ||
+    typeof apiKey !== "string" ||
+    !apiKey.trim() ||
+    /[\r\n]/.test(apiKey)
+  )
+    throw new Error("Enter a nonempty API key and choose an available secret provider.");
+
+  const available = await writableProviders(context);
+  if (!available.includes(providerName)) throw new Error("Selected secret provider is unavailable or read-only.");
+  const scope = secretScope(context.name);
+  let metadata: SecretMetadata | null;
   try {
-    const name = label + "-" + crypto.randomUUID();
-    const result = await ctx.scopes.call("secret@1", provider, "put", { name, value, ifNotExists: true }) as { id: string };
-    if (!result?.id || typeof result.id !== "string") throw new Error();
-    ref = { provider, id: result.id };
-    if (await readSecretValue(ctx, ref) !== value) throw new Error();
-    return ref;
+    metadata = await secretCall<SecretMetadata | null>(context, providerName, "getMetadata", {
+      name: secretName,
+      scope,
+    });
   } catch {
-    if (ref) await removeSecret(ctx, ref).catch(() => {});
-    throw new Error("Could not verify the new credential. Check secret provider access.");
+    throw new Error("Could not check the existing Parallel API key.");
   }
+
+  if (metadata && !hasPermission(context, secretPermission(context, "rotate")))
+    throw new Error("Parallel API key rotation is not permitted.");
+
+  try {
+    let saved: SecretMetadata;
+    if (metadata) {
+      saved = await secretCall<SecretMetadata>(context, providerName, "rotate", {
+        name: secretName,
+        scope,
+        newValue: apiKey.trim(),
+        expectedVersion: metadata.version,
+      });
+    } else {
+      saved = await secretCall<SecretMetadata>(context, providerName, "put", {
+        name: secretName,
+        scope,
+        value: apiKey.trim(),
+        description: "Parallel Search API key",
+        ifNotExists: true,
+      });
+    }
+    const check = await secretCall<{ value?: unknown }>(context, providerName, "get", { id: saved.id });
+    if (typeof check.value !== "string" || check.value !== apiKey.trim()) throw new Error();
+  } catch {
+    context.config.invalidate();
+    throw new Error("Could not store the Parallel API key in the selected secret provider.");
+  }
+  context.config.invalidate();
 }

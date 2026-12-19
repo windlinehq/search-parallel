@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { extra } from "../src/extra";
-import { defaults } from "../src/settings";
+import { defaults } from "../src/config";
 import { fakeApi } from "./helpers";
 
 test("research uses bearer auth, ignores intermediate items and deduplicates citations", async () => {

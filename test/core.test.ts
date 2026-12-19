@@ -33,7 +33,7 @@ test("Core loads the plugin and routes deferred calls to a local API", async () 
     JSON.stringify({
       name: "test-client",
       entry: "index.js",
-      require: ["tools@1", "settings@1"],
+      require: ["tools@1"],
     }),
   );
   let ctx!: PluginContext;
@@ -50,7 +50,7 @@ test("Core loads the plugin and routes deferred calls to a local API", async () 
     const core = await startCore({ home, log() {} });
     try {
       expect(core.rejected).toEqual([]);
-      expect(ctx.scopes.providers("settings@1")).toContain(name);
+      expect(ctx.config.get()).toMatchObject({ baseUrl: server.url.href, apiKeyEnv: "TEST_SEARCH_KEY" });
       const call = (method: string, ...args: unknown[]) => ctx.scopes.call("tools@1", name, method, ...args);
       const specs = (await call("listTools")) as ToolSpec[];
       expect(specs.map((spec) => spec.name)).toEqual(["web_search", "web_fetch", extra.name]);

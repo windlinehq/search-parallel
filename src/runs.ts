@@ -8,12 +8,11 @@ import type {
 import { catalog, failure, validUrl } from "./tools";
 import { extra } from "./extra";
 import { makeHttp, ProviderError } from "./http";
-import type { openSettings } from "./settings";
-
-type Settings = Awaited<ReturnType<typeof openSettings>>;
+import { readConfig } from "./config";
+import { resolveApiKey } from "./secrets";
 type Active = { controller: AbortController; done: Promise<void> };
 
-export function tools(context: PluginContext, settings: Settings) {
+export function tools(context: PluginContext) {
   const records = new Map<string, ToolRunRecord>();
   const active = new Map<string, Active>();
   const finished: string[] = [];
@@ -28,7 +27,7 @@ export function tools(context: PluginContext, settings: Settings) {
     const invalid = (message: string) => failure("TOOL_INVALID_INPUT", message);
     if (!request || !request.callId || typeof request.callId !== "string") return invalid("Missing call ID.");
     const { name, callId, timeoutMs } = request;
-    const config = settings.current();
+    const config = readConfig(context.config.get());
     const tool = catalog.get(name);
     if (!tool || (name === extra.name && !config.researchEnabled)) return failure("TOOL_NOT_FOUND", "Unknown tool.");
     let ownerUserId = request.ownerUserId;
@@ -79,11 +78,11 @@ export function tools(context: PluginContext, settings: Settings) {
     const timer = setTimeout(() => controller.abort("timeout"), Math.min(limit, timeoutMs ?? limit));
     const execute = async (): Promise<ToolResult> => {
       signal.throwIfAborted();
-      const key = await settings.key().catch(() => {
+      const key = await resolveApiKey(context, config).catch(() => {
         throw new ProviderError("Could not read the configured API key.");
       });
       signal.throwIfAborted();
-      const text = await tool.execute(input, config, makeHttp(settings.endpoint, key), signal);
+      const text = await tool.execute(input, config, makeHttp(config.baseUrl, key), signal);
       return { content: [{ type: "text", text }] };
     };
     try {
@@ -121,7 +120,7 @@ export function tools(context: PluginContext, settings: Settings) {
     if (!tool) return null;
     const spec = structuredClone(tool.spec);
     if (name === extra.name) {
-      const config = settings.current();
+      const config = readConfig(context.config.get());
       if (!config.researchEnabled) return null;
       const props = spec.inputSchema.properties as Record<string, Record<string, unknown>>;
       props.effort.default = config.researchEffort;

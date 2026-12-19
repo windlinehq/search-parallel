@@ -1,56 +1,85 @@
-import { SETTINGS_EDITABLE_FIELDS, SETTINGS_EVENT_SCHEMAS, TOOLS_EDITABLE_FIELDS } from "@windline/sdk";
-import type { PluginDefinition, SettingsScopeProvider, ToolsScopeProvider } from "@windline/sdk";
+import type { ConfigExtension, ConfigRecord, PluginContext, PluginDefinition, ToolsScopeProvider } from "@windline/sdk";
+import { extra } from "./extra";
+import { readConfig, validateConfig } from "./config";
 import { tools } from "./runs";
-import { openSettings } from "./settings";
+import { describeConfiguration, runConfigurationAction } from "./secrets";
 
-let state: { tools: ReturnType<typeof tools>; settings: Awaited<ReturnType<typeof openSettings>> } | undefined;
+let context: PluginContext | undefined;
+let state:
+  | { tools: ReturnType<typeof tools>; stopConfigListener: () => void }
+  | undefined;
 
-// Core binds method descriptors before init, so resolve the live provider on each call.
-function bind<T extends object>(
-  keys: readonly (keyof T & string)[],
-  select: (ready: NonNullable<typeof state>) => T,
-) {
+function bind<T extends object>(keys: readonly (keyof T & string)[], select: (ready: NonNullable<typeof state>) => T) {
   return Object.fromEntries(
     keys.map((key) => [
       key,
       (...args: unknown[]) => {
         if (!state) throw new Error("Search is unavailable.");
-        const provider = select(state);
-        return Reflect.apply(provider[key] as Function, provider, args);
+        const scope = select(state);
+        return Reflect.apply(scope[key] as Function, scope, args);
       },
     ]),
   );
 }
 
+async function emitToolsChanged(
+  plugin: PluginContext,
+  nextValues: ConfigRecord,
+  previousValues: ConfigRecord,
+): Promise<void> {
+  const next = readConfig(nextValues);
+  const previous = readConfig(previousValues);
+  const enableChanged = next.researchEnabled !== previous.researchEnabled;
+  if (!enableChanged && next.researchEffort === previous.researchEffort) return;
+  const enabled = next.researchEnabled;
+  await plugin
+    .emit(
+      "tools@1",
+      "ToolsChanged",
+      {
+        provider: plugin.name,
+        reason: enableChanged ? (enabled ? "added" : "removed") : "updated",
+        added: enableChanged && enabled ? [extra.name] : [],
+        removed: enableChanged && !enabled ? [extra.name] : [],
+      },
+      undefined,
+      { editableFields: [] },
+    )
+    .catch(() => {});
+}
+
+const config: ConfigExtension = {
+  validate: validateConfig,
+  async describe(query) {
+    return context ? describeConfiguration(context, query) : {};
+  },
+  async action(invocation) {
+    if (!context) throw new Error("Parallel Search is unavailable.");
+    await runConfigurationAction(context, invocation);
+  },
+};
+
 export default {
+  config,
   scopes: {
     "tools@1": bind<ToolsScopeProvider>(
       ["listTools", "getTool", "invokeTool", "cancelToolRun", "getToolRun", "listToolRuns"],
-      (s) => s.tools.scope,
-    ),
-    "settings@1": bind<SettingsScopeProvider>(
-      ["open", "refresh", "change", "save", "discard", "action", "close"],
-      (s) => s.settings.scope,
+      (ready) => ready.tools.scope,
     ),
   },
-  editableFields: { ...SETTINGS_EDITABLE_FIELDS, ...TOOLS_EDITABLE_FIELDS },
-  eventSchemas: SETTINGS_EVENT_SCHEMAS,
-  async init(context) {
-    const settings = await openSettings(context);
-    state = { settings, tools: tools(context, settings) };
-  },
-  async run({ args }) {
-    if (args.length !== 1 || args[0] !== "migrate-secrets" || !state) {
-      console.error("Usage: windline plugin search-parallel migrate-secrets");
-      return 2;
-    }
-    console.log("Migrated credentials:", await state.settings.migrateSecrets());
-    return 0;
+  async init(plugin: PluginContext) {
+    context = plugin;
+    const runtime = tools(plugin);
+    const stopConfigListener = plugin.config.onChange((next, previous) =>
+      emitToolsChanged(plugin, next, previous),
+    );
+    state = { tools: runtime, stopConfigListener };
   },
   async unload() {
     const ready = state;
     state = undefined;
-    ready?.settings.dispose();
+    context = undefined;
+    ready?.stopConfigListener();
     await ready?.tools.close();
   },
 } satisfies PluginDefinition;

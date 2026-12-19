@@ -1,6 +1,6 @@
 # windline-search-parallel
 
-Independent `tools@1` and `settings@1` plugin for Parallel. All three tools are deferred by default. Windline Agent can discover them with `tool_search` and call them by provider and tool name.
+An independent `tools@1` provider for Parallel. Its three tools are deferred by default. Windline Agent can discover them with `tool_search` and call them by provider and tool name.
 
 ## Install
 
@@ -11,20 +11,29 @@ bun ../core/bin/windline.ts plugin install --local "$PWD" --copy
 bun ../core/bin/windline.ts config validate
 ```
 
-Set `PARALLEL_API_KEY` in the Windline service environment or enter a key in **Parallel Search** in Settings. A saved key takes priority. Settings stores a secret reference when possible. The local fallback is plaintext in the plugin’s private `settings.json` with mode 0600. Clear it to use the configured fallback. For a Windline secret, set `apiKeySecret = "secret:ID:PROVIDER"` in the plugin section. This replaces environment lookup and requires access to that secret through `secret@1`.
+Configuration is stored in the Windline home `config.toml` under `[windline-search-parallel]`. Defaults are plugin fallbacks and are not written into the file.
 
-## Windline secret storage
-
-The plugin prefers `windline-localsecret`. Otherwise it uses the sole active `secret@1` provider. With no provider, new credentials use the existing local storage. A saved reference stays pinned to its provider. If access fails, restore the provider or its permissions and retry.
-
-Grant the Core user attached to `plugin:windline-search-parallel` the three permissions below. Set `user` to that user ID. If this principal has no user yet, create a dedicated one and attach it first.
-
-```sh
-windline permission grant "$user" secret.plugin.windline-search-parallel.read secret.plugin.windline-search-parallel.write secret.plugin.windline-search-parallel.delete
-windline plugin search-parallel migrate-secrets
+```toml
+[windline-search-parallel]
+apiKeyEnv = "PARALLEL_API_KEY"
+baseUrl = "https://api.parallel.ai"
+mode = "fast"
+numResults = 8
+maxCharacters = 2000
+timeoutMs = 30000
+extendedTimeoutMs = 120000
+includeDomains = []
+excludeDomains = []
+researchEnabled = true
+researchEffort = "medium"
+# apiKeySecret = "secret:ID:PROVIDER"
 ```
 
-Run the migration with the runtime stopped, then start it again. The command verifies each plugin-managed credential before removing its local value. It is safe to repeat. It leaves environment variables, explicit config and host logins alone.
+Set `PARALLEL_API_KEY` in the Windline service environment, or store a key with the **Store Parallel API key** config action. The action sends the value directly to the selected `secret@1` provider as a write-only input. Then select the saved key under **API key secret**. The saved `secret:ID:PROVIDER` reference is kept in `config.toml`; the credential value is never returned to clients. A configured secret takes priority over the environment variable. Clear the reference to use the environment variable again.
+
+`baseUrl` and `apiKeyEnv` are file-only options. Use a trusted API base URL because it receives the key. Other settings can be changed in config.toml or in the config UI. Live settings apply after Save, including defaults for search mode, result count, excerpt size, domain filters, timeouts, and research behavior. Explicit tool arguments override supported defaults.
+
+The plugin requests read, list, write, and rotate access to its own plugin-scoped secret records. To use the config UI, grant the user's Core principal `config.plugins.windline-search-parallel.read`, `config.plugins.windline-search-parallel.write`, and `config.plugins.windline-search-parallel.action.store-api-key`. Secret provider permissions are checked again when the action runs.
 
 ## Tools
 
@@ -38,33 +47,16 @@ Use this input to call a specific provider through Agent's `tool_call`.
 - `web_fetch` accepts `urls`, an array of 1 to 10 HTTP(S) URLs, plus optional `maxCharacters` per page. Results are numbered with their source URLs. Failed pages are listed separately.
 - `web_research` takes a `query`, optional `maxCharacters` and `effort` of `low`, `medium` (default) or `high`. It calls [Parallel Responses](https://docs.parallel.ai/responses-api/responses-quickstart.md) and includes URL citations when supplied.
 
-Tool arguments go to Parallel. Calls may consume credits, including calls interrupted after dispatch. Agent's usual approvals apply. The plugin keeps active calls and the 64 most recent finished calls in memory. Only the calling plugin or a principal with the corresponding `tools.runs.read` or `tools.runs.manage` permission can inspect or cancel them.
+Tool arguments go to Parallel. Calls may consume credits, including calls interrupted after dispatch. The plugin keeps active calls and the 64 most recent finished calls in memory. Only the calling plugin or a principal with the corresponding `tools.runs.read` or `tools.runs.manage` permission can inspect or cancel them.
 
 ## Defaults
 
-The following settings are optional. Supported search modes are `fast`, `turbo`, `basic`, `advanced`.
-
-```toml
-[windline-search-parallel]
-apiKeyEnv = "PARALLEL_API_KEY"
-baseUrl = "https://api.parallel.ai"
-mode = "fast"
-numResults = 8
-includeDomains = []
-excludeDomains = []
-researchEnabled = true
-researchEffort = "medium"
-maxCharacters = 2000
-timeoutMs = 30000
-extendedTimeoutMs = 120000
-```
-
-Use a trusted API base URL because it receives the key. Settings can override the mode, result count, excerpt size and timeouts for future calls. The extended timeout applies to `web_research`. Character limits range from 100 to 50,000. Page text and synthesized answers default to four times the excerpt size, capped at 50,000.
+Supported search modes are `fast`, `turbo`, `basic`, and `advanced`. Search and fetch timeout defaults to 30 seconds; research defaults to 120 seconds. Character limits range from 100 to 50,000. Page text and synthesized answers default to four times the excerpt size, capped at 50,000.
 
 Save **Domains to include** and **Domains to exclude** to set defaults for `web_search`. Each list accepts up to 100 unique hostnames such as `docs.example.org`. If a call supplies either domain filter, its filters replace both defaults for that call. These settings do not restrict access to sites.
 
-Turn off **Enable web research** to hide `web_research` and reject new calls immediately. Calls already running continue. Set **Default research effort** to `low`, `medium` or `high`. An explicit `effort` takes precedence for that request.
+Turn off **Enable web research** to hide `web_research` and reject new calls immediately. Calls already running continue. Set **Default research effort** to `low`, `medium`, or `high`. An explicit `effort` takes precedence for that request.
 
 ## Development
 
-Run `bun install --frozen-lockfile`, `bun run typecheck` and `bun test`. Tests use local responses and a temporary Windline home. The provider adapter and mapping tests were adapted from `valet-search-parallel` under AGPL-3.0.
+Run `bun install --ignore-scripts`, `bun run typecheck`, and `bun test`. Tests use local responses and temporary directories. The provider adapter and mapping tests were adapted from `valet-search-parallel` under AGPL-3.0.
