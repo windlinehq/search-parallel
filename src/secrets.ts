@@ -9,7 +9,7 @@ import {
   type SecretMetadata,
   type SecretProviderInfo,
 } from "@windline/sdk";
-import { isSecretReference, parseSecretReference, type Config } from "./config";
+import { getParsedSecretReference, isSecretReference, type Config } from "./config";
 
 const secretName = "search-parallel-api-key";
 const secretScope = (plugin: string) => ({ kind: "plugin" as const, plugin });
@@ -29,7 +29,7 @@ function hasPermission(context: PluginContext, permission: string, userId?: stri
 
 export async function resolveApiKey(context: PluginContext, config: Config): Promise<string | undefined> {
   if (config.apiKeySecret) {
-    const reference = parseSecretReference(config.apiKeySecret);
+    const reference = getParsedSecretReference(config);
     if (!reference) throw new Error("Configured API key reference is invalid.");
     const providers = context.scopes.providers("secret@1");
     const providerName = reference.provider ?? (providers.length === 1 ? providers[0] : undefined);
@@ -48,41 +48,67 @@ export async function resolveApiKey(context: PluginContext, config: Config): Pro
 
 async function listManagedKeys(context: PluginContext): Promise<Array<{ provider: string; metadata: SecretMetadata }>> {
   if (!hasPermission(context, secretPermission(context, "list"))) return [];
-  const result: Array<{ provider: string; metadata: SecretMetadata }> = [];
-  for (const providerName of context.scopes.providers("secret@1")) {
-    try {
-      const entries = await secretCall<SecretMetadata[]>(context, providerName, "list", {
-        scope: secretScope(context.name),
-        prefix: secretName,
-      });
-      for (const metadata of entries) {
-        if (
-          metadata?.name === secretName &&
-          metadata.scope?.kind === "plugin" &&
-          metadata.scope.plugin === context.name &&
-          typeof metadata.id === "string"
-        )
-          result.push({ provider: providerName, metadata });
+  const providers = context.scopes.providers("secret@1");
+  if (providers.length === 0) return [];
+  const scope = secretScope(context.name);
+  const perProvider = await Promise.all(
+    providers.map(async (providerName) => {
+      try {
+        const entries = await secretCall<SecretMetadata[]>(context, providerName, "list", {
+          scope,
+          prefix: secretName,
+        });
+        const matched: Array<{ provider: string; metadata: SecretMetadata }> = [];
+        for (const metadata of entries) {
+          if (
+            metadata?.name === secretName &&
+            metadata.scope?.kind === "plugin" &&
+            metadata.scope.plugin === context.name &&
+            typeof metadata.id === "string"
+          )
+            matched.push({ provider: providerName, metadata });
+        }
+        return matched;
+      } catch {
+        // A missing or unavailable optional secret provider contributes no choices.
+        return [];
       }
-    } catch {
-      // A missing or unavailable optional secret provider contributes no choices.
-    }
+    }),
+  );
+  return perProvider.flat();
+}
+
+async function isWritableProvider(context: PluginContext, providerName: string): Promise<boolean> {
+  if (!hasPermission(context, secretPermission(context, "write"))) return false;
+  if (!context.scopes.providers("secret@1").includes(providerName)) return false;
+  try {
+    const info = await secretCall<SecretProviderInfo | null>(context, providerName, "describe");
+    return info?.readOnly !== true;
+  } catch {
+    // A provider without describe() can still be checked by the write call itself.
+    return true;
   }
-  return result;
 }
 
 async function writableProviders(context: PluginContext): Promise<string[]> {
   if (!hasPermission(context, secretPermission(context, "write"))) return [];
+  const providers = context.scopes.providers("secret@1");
+  if (providers.length === 0) return [];
+  const checks = await Promise.all(
+    providers.map(async (providerName) => {
+      try {
+        const info = await secretCall<SecretProviderInfo | null>(context, providerName, "describe");
+        return info?.readOnly === true ? null : providerName;
+      } catch {
+        // A provider without describe() can still be checked by the write call itself.
+        return providerName;
+      }
+    }),
+  );
   const names: string[] = [];
-  for (const providerName of context.scopes.providers("secret@1")) {
-    try {
-      const info = await secretCall<SecretProviderInfo | null>(context, providerName, "describe");
-      if (info?.readOnly === true) continue;
-      names.push(providerName);
-    } catch {
-      // A provider without describe() can still be checked by the write call itself.
-      names.push(providerName);
-    }
+  for (let i = 0; i < checks.length; i++) {
+    const name = checks[i];
+    if (name) names.push(name);
   }
   return names;
 }
@@ -107,7 +133,11 @@ function actionFor(providers: string[]): ConfigAction | undefined {
 }
 
 export async function describeConfiguration(context: PluginContext, query: ConfigQuery): Promise<ConfigDetails> {
-  const listed = await listManagedKeys(context);
+  const canStore = hasPermission(context, configPermissions.action(context.name, "store-api-key"), query.userId);
+  const [listed, providers] = await Promise.all([
+    listManagedKeys(context),
+    canStore ? writableProviders(context) : Promise.resolve([]),
+  ]);
   const options: NonNullable<ConfigDetails["options"]>[string][number][] = [
     { value: null, label: "Use environment variable" },
     ...listed.map(({ provider: providerName, metadata }) => ({
@@ -123,9 +153,6 @@ export async function describeConfiguration(context: PluginContext, query: Confi
   )
     options.push({ value: committed, label: "Current configured secret" });
 
-  const providers = hasPermission(context, configPermissions.action(context.name, "store-api-key"), query.userId)
-    ? await writableProviders(context)
-    : [];
   const action = actionFor(providers);
   return {
     options: { parallelApiKeys: options },
@@ -149,8 +176,9 @@ export async function runConfigurationAction(context: PluginContext, invocation:
   )
     throw new Error("Enter a nonempty API key and choose an available secret provider.");
 
-  const available = await writableProviders(context);
-  if (!available.includes(providerName)) throw new Error("Selected secret provider is unavailable or read-only.");
+  if (!(await isWritableProvider(context, providerName)))
+    throw new Error("Selected secret provider is unavailable or read-only.");
+  const trimmedKey = apiKey.trim();
   const scope = secretScope(context.name);
   let metadata: SecretMetadata | null;
   try {
@@ -171,20 +199,20 @@ export async function runConfigurationAction(context: PluginContext, invocation:
       saved = await secretCall<SecretMetadata>(context, providerName, "rotate", {
         name: secretName,
         scope,
-        newValue: apiKey.trim(),
+        newValue: trimmedKey,
         expectedVersion: metadata.version,
       });
     } else {
       saved = await secretCall<SecretMetadata>(context, providerName, "put", {
         name: secretName,
         scope,
-        value: apiKey.trim(),
+        value: trimmedKey,
         description: "Parallel Search API key",
         ifNotExists: true,
       });
     }
     const check = await secretCall<{ value?: unknown }>(context, providerName, "get", { id: saved.id });
-    if (typeof check.value !== "string" || check.value !== apiKey.trim()) throw new Error();
+    if (typeof check.value !== "string" || check.value !== trimmedKey) throw new Error();
   } catch {
     context.config.invalidate();
     throw new Error("Could not store the Parallel API key in the selected secret provider.");

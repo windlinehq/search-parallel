@@ -29,22 +29,30 @@ export const extra: Definition = {
       },
       signal,
     )) as { output: { type: string; content?: Part[] }[] };
-    const parts = res.output
-      .filter((item) => item.type === "message")
-      .flatMap((item) => item.content ?? [])
-      .filter((part) => part.type === "output_text");
-    const answer = parts
-      .map((part) => part.text)
-      .join("\n")
-      .trim();
-    if (!answer) throw new ProviderError("Parallel returned no research answer.");
+    const texts: (string | undefined)[] = [];
     const sources = new Map<string, string | undefined>();
-    for (const part of parts)
-      for (const a of part.annotations ?? []) {
-        if (a.type === "url_citation" && a.url) sources.set(a.url, a.title);
+    for (let i = 0; i < res.output.length; i++) {
+      const item = res.output[i]!;
+      if (item.type !== "message" || !item.content) continue;
+      const content = item.content;
+      for (let j = 0; j < content.length; j++) {
+        const part = content[j]!;
+        if (part.type !== "output_text") continue;
+        texts.push(part.text);
+        if (part.annotations) {
+          for (let k = 0; k < part.annotations.length; k++) {
+            const a = part.annotations[k]!;
+            if (a.type === "url_citation" && a.url) sources.set(a.url, a.title);
+          }
+        }
       }
+    }
+    const answer = texts.join("\n").trim();
+    if (!answer) throw new ProviderError("Parallel returned no research answer.");
     const text = clip(answer, maxCharacters ?? Math.min(50000, config.maxCharacters * 4));
-    const hits = [...sources].map(([url, title]) => ({ url, title }));
-    return hits.length ? text + "\n\n" + formatHits(hits, config.maxCharacters) : text;
+    if (sources.size === 0) return text;
+    const hits: { url: string; title: string | undefined }[] = [];
+    for (const [url, title] of sources) hits.push({ url, title });
+    return text + "\n\n" + formatHits(hits, config.maxCharacters);
   },
 };

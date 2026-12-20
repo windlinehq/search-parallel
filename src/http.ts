@@ -19,11 +19,12 @@ export function makeHttp(
     if (!key) throw new ProviderError(`Configure a ${provider.label} API key with secret@1 or an environment variable.`);
     let res: Response;
     try {
+      const authHeaders = provider.headers(key, path);
       res = await request(baseUrl + path, {
         method,
         signal,
         redirect: "error",
-        headers: { "content-type": "application/json", ...provider.headers(key, path) },
+        headers: body === undefined ? authHeaders : { "content-type": "application/json", ...authHeaders },
         body: body === undefined ? undefined : JSON.stringify(body),
       });
     } catch {
