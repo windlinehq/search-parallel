@@ -52,9 +52,10 @@ export async function run({ args: input, cli, context, token, userId, setupConfi
     const stored = options.find(option => option.provider === localSecretProvider && typeof option.value === "string");
     const canStore = context.cliInvocation &&
       current.actions?.some(action => action.id === "store-api-key" && !action.disabled);
+    const providers = context.scopes.providers("secret@1");
     const sources: CliChoice[] = [{ value: "keep", label: "Keep the current credential source" }];
     if (setupConfig) sources.push({ value: "env", label: "Use an environment variable" });
-    sources.push({ value: "reference", label: "Use an existing Windline secret reference" });
+    if (providers.length) sources.push({ value: "reference", label: "Use an existing Windline secret reference" });
     if (stored && stored.value !== apiKeySecret) sources.push({ value: "stored", label: "Use the saved local key" });
     if (canStore) sources.push({ value: "store", label: "Save or replace a key in Windline Local Secrets" });
     if (!setupConfig) {
@@ -73,14 +74,20 @@ export async function run({ args: input, cli, context, token, userId, setupConfi
       io.out(`Set ${cli.terminalLine(selected)} in the Windline service environment and restart the service.`);
     } else if (source === "reference") {
       reference = (await prompts.password("Windline secret reference (secret:<id>:<provider>)", {
-        validate: value => secretReference.test(value.trim()) ? undefined : "Enter a Windline secret reference.",
+        validate(value) {
+          const ref = value.trim();
+          if (!secretReference.test(ref)) return "Enter a Windline secret reference.";
+          const backend = ref.split(":")[2];
+          if (backend && !providers.includes(backend)) return "Choose an installed provider: " + providers.join(", ") + ".";
+          if (!backend && providers.length > 1) return "Include the provider name in the reference.";
+        },
       })).trim();
       io.out("The plugin needs read access to the referenced secret.");
     } else if (source === "keep" && !apiKeySecret) {
       io.out(`Set ${cli.terminalLine(env)} in the Windline service environment and restart the service.`);
     }
     if (source === "stored" && typeof stored?.value === "string") reference = stored.value;
-    if (!canStore && context.scopes.providers("secret@1").includes(localSecretProvider)) io.out("To store a key here, give the plugin read, list and write access to its secrets in Windline Local Secrets. Replacing a key also requires rotate access.");
+    if (!canStore && providers.includes(localSecretProvider)) io.out("To store a key here, give the plugin read, list and write access to its secrets in Windline Local Secrets. Replacing a key also requires rotate access.");
     else if (!canStore) io.out("Enable Windline Local Secrets or use the config UI to store a key.");
 
     const oldMode = String(current.values.mode ?? defaults.mode);

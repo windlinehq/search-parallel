@@ -29,6 +29,8 @@ function terminal(answers: string[], writes: string[], confirm?: () => boolean |
       return answer;
     },
     async password(message, options) {
+      if (message.startsWith("Windline secret reference"))
+        expect(options?.validate?.("secret:fixture-key:mistyped-provider")).toContain("provider");
       const answer = answers.shift();
       if (answer === undefined || options?.validate?.(answer)) throw new Error(`Unexpected input for ${message}.`);
       return answer;
@@ -88,7 +90,7 @@ test("setup still saves search defaults without the file-only setup capability",
   const core = await startCore({ home: tmp.path, log() {} });
   try {
     const output: string[] = [];
-    const host = terminal(["keep", provider.defaultMode, "4"], output, () => true);
+    const host = terminal([provider.defaultMode, "4"], output, () => true);
     expect(await core.runPlugin(name, ["setup"], host)).toBe(0);
     expect(output.join("\n")).toContain("Update Windline Core to edit file-only credential settings here.");
     expect((Bun.TOML.parse(await readFile(config, "utf8")) as Record<string, unknown>)[name]).toEqual({
@@ -104,6 +106,12 @@ test("setup accepts a secret reference without displaying it and rejects a stale
   const config = await install(tmp.path);
   const original = `[${name}]\nnumResults = 6\n`;
   await writeFile(config, original);
+  const vault = join(tmp.path, "plugins", "test-vault");
+  await mkdir(vault);
+  await writeFile(join(vault, "windline.json"), JSON.stringify({
+    name: "test-vault", entry: "index.js", provides: ["secret@1"],
+  }));
+  await writeFile(join(vault, "index.js"), 'export default { init() {}, scopes: { "secret@1": {} } };');
   const core = await startCore({ home: tmp.path, cliInvocation: true, log() {} });
   try {
     const output: string[] = [];
