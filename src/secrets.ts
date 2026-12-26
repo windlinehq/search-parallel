@@ -12,6 +12,9 @@ import {
 import { getParsedSecretReference, isSecretReference, type Config } from "./config";
 
 const secretName = "search-parallel-api-key";
+export const localSecretProvider = "windline-localsecret";
+const setupProviders = (context: PluginContext) => context.scopes.providers("secret@1")
+  .filter(name => !context.cliInvocation || name === localSecretProvider);
 const secretScope = (plugin: string) => ({ kind: "plugin" as const, plugin });
 const secretPermission = (context: PluginContext, operation: "read" | "write" | "list" | "rotate") =>
   secretPermissions.plugin(context.name, operation);
@@ -48,7 +51,7 @@ export async function resolveApiKey(context: PluginContext, config: Config): Pro
 
 async function listManagedKeys(context: PluginContext): Promise<Array<{ provider: string; metadata: SecretMetadata }>> {
   if (!hasPermission(context, secretPermission(context, "list"))) return [];
-  const providers = context.scopes.providers("secret@1");
+  const providers = setupProviders(context);
   if (providers.length === 0) return [];
   const scope = secretScope(context.name);
   const perProvider = await Promise.all(
@@ -80,7 +83,7 @@ async function listManagedKeys(context: PluginContext): Promise<Array<{ provider
 
 async function isWritableProvider(context: PluginContext, providerName: string): Promise<boolean> {
   if (!hasPermission(context, secretPermission(context, "write"))) return false;
-  if (!context.scopes.providers("secret@1").includes(providerName)) return false;
+  if (!setupProviders(context).includes(providerName)) return false;
   try {
     const info = await secretCall<SecretProviderInfo | null>(context, providerName, "describe");
     return info?.readOnly !== true;
@@ -92,7 +95,9 @@ async function isWritableProvider(context: PluginContext, providerName: string):
 
 async function writableProviders(context: PluginContext): Promise<string[]> {
   if (!hasPermission(context, secretPermission(context, "write"))) return [];
-  const providers = context.scopes.providers("secret@1");
+  if (context.cliInvocation && (!hasPermission(context, secretPermission(context, "list")) ||
+      !hasPermission(context, secretPermission(context, "read")))) return [];
+  const providers = setupProviders(context);
   if (providers.length === 0) return [];
   const checks = await Promise.all(
     providers.map(async (providerName) => {
@@ -143,6 +148,7 @@ export async function describeConfiguration(context: PluginContext, query: Confi
     ...listed.map(({ provider: providerName, metadata }) => ({
       value: `secret:${metadata.id}:${providerName}`,
       label: `Parallel API key (${providerName})`,
+      ...(context.cliInvocation && { provider: providerName }),
     })),
   ];
 
@@ -153,7 +159,9 @@ export async function describeConfiguration(context: PluginContext, query: Confi
   )
     options.push({ value: committed, label: "Current configured secret" });
 
-  const action = actionFor(providers);
+  const needsRotate = context.cliInvocation && listed.length > 0;
+  const action = needsRotate && !hasPermission(context, secretPermission(context, "rotate"))
+    ? undefined : actionFor(providers);
   return {
     options: { parallelApiKeys: options },
     actions: action ? [action] : [],

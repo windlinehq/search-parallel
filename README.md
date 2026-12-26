@@ -35,6 +35,14 @@ Set `PARALLEL_API_KEY` in the Windline service environment, or store a key with 
 
 The plugin requests read, list, write, and rotate access to its own plugin-scoped secret records. To use the config UI, grant the user's Core principal `config.plugins.windline-search-parallel.read`, `config.plugins.windline-search-parallel.write`, and `config.plugins.windline-search-parallel.action.store-api-key`. Secret provider permissions are checked again when the action runs.
 
+## Interactive setup
+
+Run `windline plugin search-parallel setup` in a terminal. Choose a credential source, set the default search mode and result count, then review and confirm the changes. Use `windline plugin search-parallel setup --help` for help.
+
+Set `PARALLEL_API_KEY` in the Windline service environment and restart the service, or choose an existing `secret@1` reference. Only the variable name or the reference is stored in `config.toml`. Updating file-only settings from setup requires a Core version with CLI setup support. On older Core, use the operator settings below.
+
+When Windline Local Secrets is available and writable, setup can also save or rotate a key through the masked **Store Parallel API key** action and select its reference. If an edit conflicts after the key is stored, rerun setup and choose **Use the saved local key**. For other secret providers, use the config UI action or enter an existing reference. Storage protection depends on the active Local Secrets backend. The default is plaintext SQLite. Run `windline plugin localsecret status` to check.
+
 ## Tools
 
 Use this input to call a specific provider through Agent's `tool_call`.

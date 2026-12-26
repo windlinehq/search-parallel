@@ -31,7 +31,7 @@ test("manifest exposes only safe configuration fields and uses the 2020-12 schem
     "extendedTimeoutMs",
   ].sort());
   expect(properties.baseUrl["x-windline"]).toEqual({ live: true });
-  expect(properties.apiKeyEnv["x-windline"]).toEqual({ live: true });
+  expect(properties.apiKeyEnv["x-windline"]).toEqual({ live: true, setup: true });
   expect(Object.keys(properties)).not.toContain("apiKey");
   expect(manifest.permissions).toContain("config.plugins.windline-search-parallel.read");
   expect(manifest.permissions).toContain("config.plugins.windline-search-parallel.write");

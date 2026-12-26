@@ -1,3 +1,4 @@
+import { run } from "./cli";
 import type { ConfigExtension, ConfigRecord, PluginContext, PluginDefinition, ToolsScopeProvider } from "@windline/sdk";
 import { extra } from "./extra";
 import { readConfig, validateConfig } from "./config";
@@ -60,6 +61,7 @@ const config: ConfigExtension = {
 };
 
 export default {
+  run,
   config,
   scopes: {
     "tools@1": bind<ToolsScopeProvider>(
